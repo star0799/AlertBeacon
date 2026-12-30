@@ -41,6 +41,7 @@ SDC_TOKEN_SYNC_SCRIPT_FILE = os.path.join(BASE_DIR, "scripts", "sdc_token_sync.u
 SDC_TOKEN_SYNC_LOADER_FILE = os.path.join(BASE_DIR, "scripts", "sdc_token_sync_loader.user.js")
 
 PAYMENT_FOR_PORT_CHARGE = "Port Charge"
+PAYMENT_METHOD_RWCC = "RWCC Points"
 PAYMENT_FOR_NON_MEMBER_SURCHARGE = "Non Member Surcharge"
 PAYMENT_FOR_GRATUITY_CHARGE = "Gratuity Charge"
 PAYMENT_FOR_AMENDMENT_CHARGE = "Amendment Charge"
@@ -509,7 +510,7 @@ def cruise_pay(code: str):
 
         method_map = {
             "credit_card": "Credit Card",
-            "rwcc_points": "RWCC Points",
+            "rwcc_points": PAYMENT_METHOD_RWCC,
             "genting_points": "Genting Points",
         }
         allowed_methods = set(method_map.values())
@@ -2348,16 +2349,170 @@ def _create_credit_card_paylink_for_booking(
     }, 200
 
 
+def _rwcc_error_reason(response) -> tuple[str, dict]:
+    # Only expose known diagnostics. Backend messages can echo passenger data.
+    try:
+        data = response.json()
+    except ValueError:
+        return "官網未回傳 JSON 錯誤說明", {}
+    if not isinstance(data, dict):
+        return "無法辨識官網錯誤格式", {}
+    diagnostics = {}
+    for key in ("code", "statusCode", "httpStatus"):
+        if re.fullmatch(r"[0-9]{3,5}", str(data.get(key))):
+            diagnostics[key] = data[key]
+    messages = data.get("message") or data.get("error")
+    if not isinstance(messages, list):
+        messages = [messages]
+    reasons = []
+    fields = set()
+    for message in messages:
+        if not isinstance(message, str):
+            continue
+        msg = message.lower()
+        fields.update(re.findall(
+            r"\b(?:payment_method(?:\.\d{1,2}\.(?:payment_for|payment_method))?|payment_for|"
+            r"recordupdatedtime|booking_id|port_charge|non_member_surcharge|rwcc_points)\b", msg
+        ))
+        if "insufficient" in msg or "not enough" in msg or "不足" in msg:
+            reason = "官網提示餘額或可用額度不足"
+        elif "already paid" in msg:
+            reason = "官網顯示已付款，請勿重複付款"
+        elif "recordupdatedtime" in msg or "record updated" in msg:
+            reason = "請檢查訂單更新時間 (recordUpdatedTime)"
+        elif "payment_for" in msg:
+            reason = "請檢查付款項目 (payment_for)"
+        elif "payment_method" in msg or "payment method" in msg:
+            reason = "請檢查付款方式 (payment_method)"
+        elif "booking_id" in msg:
+            reason = "請檢查訂單編號 (booking_id)"
+        elif "expired" in msg:
+            reason = "官網提示已逾期，請確認訂單及登入狀態"
+        else:
+            continue
+        if reason not in reasons:
+            reasons.append(reason)
+    diagnostics["fields"] = sorted(fields)
+    reason = "、".join(reasons) or "官網未提供可辨識的原因，請確認訂單狀態"
+    return reason, diagnostics
+
+
+_rwcc_forms = {}
+_rwcc_forms_lock = threading.Lock()
+
+
+def _expire_rwcc_form(code):
+    with _rwcc_forms_lock:
+        _rwcc_forms.pop(code, None)
+
+
+@app.route("/cruise/rwcc/<code>", methods=["GET", "POST"])
+def cruise_rwcc_checkout(code):
+    headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+               "X-Frame-Options": "DENY", "Content-Type": "text/html; charset=utf-8"}
+    with _rwcc_forms_lock:
+        item = _rwcc_forms.get(code)
+        if not item or item["expires"] <= time.time():
+            return "連結已使用或失效，請先至星夢官網確認訂單付款狀態。", 410, headers
+        # LINE previews only GET the landing page. Release the signed form once.
+        if request.method == "POST":
+            _rwcc_forms.pop(code)
+            return item["form"], 200, headers
+    return (
+        '<!doctype html><html lang="zh-Hant"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<title>星夢郵輪服務費</title><body style="max-width:30em;margin:10vh auto;padding:1em">'
+        f'<h2>星夢郵輪服務費</h2><p>{html.escape(item["amount"])}</p>'
+        '<p>若已付款，請勿重複操作。此連結僅可前往付款一次。</p>'
+        '<form method="post"><button style="font-size:1.1em;padding:12px">前往信用卡付款</button></form></body></html>',
+        200, headers,
+    )
+
+
+def _rwcc_gratuity_link(payload, diagnostics, summary, booking_id, points, ttl_seconds):
+    amount = _to_decimal(diagnostics.get("amount"))
+    if not amount or amount <= 0 or diagnostics.get("transaction_type") != "sale":
+        return None
+    if (not _summary_has_payable_gratuity(summary)
+            or str(summary.get("id", booking_id)) != str(booking_id)
+            or amount != _summary_gratuity_credit_card_amount(summary)
+            or _payment_status_is_paid(summary.get("customer_order_status"))
+            or summary.get("payment_method") != PAYMENT_METHOD_RWCC):
+        return None
+    modes = summary.get("gratuity_charge_mode") or []
+    if isinstance(modes, dict):
+        modes = [modes]
+    currencies = {m.get("payment_gateway_currency_code") or m.get("currency")
+                  for m in modes if isinstance(m, dict) and not m.get("is_config_free")}
+    currency = diagnostics.get("currency")
+    if not currency or currencies != {currency}:
+        return None
+    gateway = payload["cybersource_response"]
+    endpoint, config = gateway["endPoint"], gateway["config"]
+    if (not isinstance(endpoint, str)
+            or not re.fullmatch(r"https://(?:[a-z0-9-]+\.)*cybersource\.com/[^\s\\]*", endpoint, re.I)
+            or not config.get("signature") or not config.get("transaction_uuid")):
+        return None
+    fare = _to_decimal(summary.get("cabin_fare"))
+    port = _to_decimal(points)
+    if fare is None or not port:
+        return None
+    total = _fmt_decimal(fare + port)
+    charge = f"{currency} {amount:,.2f}"
+    ttl = _normalize_ttl_seconds(ttl_seconds)
+    code = secrets.token_urlsafe(32)
+    if not PUBLIC_BASE_URL.startswith("https://"):
+        return None
+    url = f"{PUBLIC_BASE_URL.rstrip('/')}/cruise/rwcc/{code}"
+    expires = int(time.time()) + ttl
+    with _rwcc_forms_lock:
+        _rwcc_forms[code] = {
+            "expires": expires, "amount": charge,
+            "form": _build_auto_post_form(endpoint, config),
+        }
+    timer = threading.Timer(ttl, _expire_rwcc_form, args=(code,))
+    timer.daemon = True
+    timer.start()
+    text = (
+        f"郵輪訂單待付款｜{summary.get('departure_date') or ''}\n訂單：{booking_id}\n"
+        f"預計使用 {total} 點客房積分（房費 {_fmt_decimal(fare)} 點、港務費 {_fmt_decimal(port)} 點）\n"
+        f"服務費待刷卡：{charge}\n"
+        f"請於 {datetime.fromtimestamp(expires):%H:%M:%S} 前開啟，限本人使用，請勿轉傳。\n"
+        f"{url}\n付款完成後請至官網確認訂單與扣點狀態。"
+    )
+    return {"ok": True, "payment_pending": True, "pay_url": url, "summary_text": text}
+
+
+def _rwcc_gateway_diagnostics(payload):
+    gateway = payload.get("cybersource_response") if isinstance(payload, dict) else None
+    if not isinstance(gateway, dict) or not gateway.get("endPoint"):
+        return {}
+    details = {"gateway": "cybersource"}
+    config = gateway.get("config")
+    if isinstance(config, dict):
+        # Never store the signed form, customer fields or gateway URL.
+        for key, pattern in (
+            ("amount", r"[0-9]{1,12}(?:\.[0-9]{1,6})?"),
+            ("currency", r"[A-Z]{3}"),
+            ("transaction_type", r"[a-z_]{1,40}(?:,[a-z_]{1,40})?"),
+        ):
+            value = str(config.get(key, ""))
+            if re.fullmatch(pattern, value):
+                details[key] = value
+    return details
+
+
 def _pay_port_charge_with_rwcc(
     booking_id: int,
     record_updated_time: str,
     required_rwcc_points: str | None = None,
+    ttl_seconds: int = 300,
 ) -> tuple[dict, int]:
     access_token = get_latest_access_token()
     if not access_token:
         return {"ok": False, "error": "請先手動登入一次讓 Token Sync 回灌"}, 401
 
-    payment_method = _build_payment_items("rwcc_points", include_surcharge=False)
+    payment_method = _build_payment_items(PAYMENT_METHOD_RWCC, include_surcharge=False)
     if not payment_method:
         return {"ok": False, "error": "invalid payment_method"}, 400
 
@@ -2367,29 +2522,43 @@ def _pay_port_charge_with_rwcc(
         "recordUpdatedTime": record_updated_time,
     }
     url = f"{CRUISE_BACKEND_BASE}/customers/v2/booking/payment/{booking_id}"
+    trace = _make_trace_id()
+
+    def log_result(status, reason, diagnostics=None):
+        entry = {
+            "time": ts(), "trace": trace, "status": status, "reason": reason,
+            "response": diagnostics or {},
+            "booking_id": "***" + str(booking_id)[-3:] if booking_id >= 1000 else "***",
+            "payment_method": body["payment_method"],
+            "recordUpdatedTime": record_updated_time if _RECORD_UPDATED_TIME_RE.fullmatch(record_updated_time) else "other",
+        }
+        path = os.path.join(STATE_DIR, "rwcc_payments.jsonl")
+        try:
+            with FileLock(path + ".lock", timeout=2), open(path, "a", encoding="utf-8") as log:
+                log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            print(f"[CRUISE] RWCC log failed trace={trace} {type(exc).__name__}", flush=True)
+
     try:
         r = request_cruise("POST", url, access_token=access_token, headers_type="payment", json=body)
     except Exception as ex:
-        return {"ok": False, "error": f"客房積分兌換失敗：{type(ex).__name__}"}, 502
+        log_result(None, type(ex).__name__)
+        return {"ok": False, "error": f"客房積分兌換結果未確認，請先查詢訂單，避免重複付款。\n查詢編號：{trace}"}, 502
 
     if _handle_unauthorized(r.status_code, "payment", f"status={r.status_code}", notify_mode="action_fail"):
+        log_result(r.status_code, "unauthorized")
         return {"ok": False, "error": _unauthorized_error("payment")}, 401
     if r.status_code >= 400:
-        detail = ""
-        try:
-            detail = json.dumps(r.json() or {}, ensure_ascii=False)[:500]
-        except Exception:
-            detail = (r.text or "")[:500]
-        return {"ok": False, "error": f"客房積分兌換失敗 (status={r.status_code})", "detail": detail}, 502
+        reason, diagnostics = _rwcc_error_reason(r)
+        log_result(r.status_code, reason, diagnostics)
+        return {"ok": False, "error": f"客房積分兌換失敗 (status={r.status_code})\n{reason}\n查詢編號：{trace}"}, 502
 
     payload = {}
     try:
         payload = r.json() or {}
     except Exception:
         payload = {}
-    cs = (payload.get("cybersource_response") or {}) if isinstance(payload, dict) else {}
-    if cs.get("endPoint"):
-        return {"ok": False, "error": "客房積分付款 unexpectedly returned cybersource flow"}, 502
+    diagnostics = _rwcc_gateway_diagnostics(payload)
 
     refreshed_summary = {}
     latest_record_updated_time = record_updated_time
@@ -2400,18 +2569,37 @@ def _pay_port_charge_with_rwcc(
             booking_id,
             latest_record_updated_time,
         )
-        status_text = (refreshed_summary.get("port_charge_status") or "").strip().lower()
-        if status_text == "paid":
+        status_text = str(refreshed_summary.get("port_charge_status") or "").strip().lower()
+        if _payment_status_is_paid(status_text):
             break
         if attempt == 0:
             time.sleep(1)
-    if status_text != "paid":
+    diagnostics["port_charge_status"] = status_text if status_text in {
+        "paid", "unpaid", "pending", "completed", "success", "succeeded", "failed"
+    } else "unknown"
+    link = _rwcc_gratuity_link(payload, diagnostics, refreshed_summary, booking_id,
+                               required_rwcc_points, ttl_seconds)
+    if link:
+        log_result(r.status_code, "gratuity_payment_pending", diagnostics)
+        return link, 200
+    if diagnostics.get("gateway") and _to_decimal(diagnostics.get("amount")) != 0:
+        log_result(r.status_code, "gateway_review_required", diagnostics)
+        return {"ok": False, "error": f"無法核對剩餘款項或付款表單，請至官網確認，勿重複付款。\n查詢編號：{trace}"}, 502
+    if not _payment_status_is_paid(status_text):
+        log_result(r.status_code, "payment_unconfirmed", diagnostics)
+        message = "港務費尚未確認付清"
+        if diagnostics.get("gateway"):
+            message = "官網回傳付款表單，積分兌換尚未確認"
+            if "amount" in diagnostics and "currency" in diagnostics:
+                message += f"（表單金額 {diagnostics['currency']} {diagnostics['amount']}）"
         return {
             "ok": False,
-            "error": f"客房積分兌換後港務費狀態仍為 {status_text or 'unknown'}",
-            "detail": payload if isinstance(payload, dict) else {},
+            "error": f"{message}。請先查詢官網訂單，勿重複付款。\n查詢編號：{trace}",
         }, 502
 
+    log_result(r.status_code, "paid", diagnostics)
+    if refreshed_summary.get("payment_method") != PAYMENT_METHOD_RWCC:
+        return {"ok": True, "summary_text": f"訂單 {booking_id} 港務費已付清，請至官網確認付款方式。"}, 200
     required_text = _fmt_decimal(required_rwcc_points) if required_rwcc_points is not None else ""
     lines = [
         "✅ 已使用客房積分抵扣港務費",
@@ -2460,14 +2648,20 @@ def _continue_rwcc_pending(line_user_id: str, use_rwcc: bool) -> tuple[dict, int
     if not latest_record_updated_time:
         return {"ok": False, "error": "無法取得 recordUpdatedTime，請重新下訂"}, 400
 
+    if use_rwcc and not booking_summary:
+        return {"ok": False, "error": "無法確認訂單，尚未送出積分付款。請稍後再試。"}, 502
+    # Claim this exact confirmation before payment, without removing a newer order.
+    if not _pop_rwcc_pending(line_user_id, pending):
+        return {"ok": False, "error": "確認已處理或已變更，請查看最新訂單。"}, 409
     if use_rwcc:
+        if _payment_status_is_paid(booking_summary.get("port_charge_status")):
+            return {"ok": True, "summary_text": f"訂單 {booking_id} 港務費已付清，未再次扣點。"}, 200
         result, status = _pay_port_charge_with_rwcc(
             booking_id=booking_id,
             record_updated_time=latest_record_updated_time,
             required_rwcc_points=required_rwcc_points,
+            ttl_seconds=ttl_seconds,
         )
-        if status == 200 and result.get("ok"):
-            _clear_rwcc_pending(line_user_id)
         return result, status
     result, status = _create_credit_card_paylink_for_booking(
         booking_id=booking_id,
@@ -2475,8 +2669,6 @@ def _continue_rwcc_pending(line_user_id: str, use_rwcc: bool) -> tuple[dict, int
         ttl_seconds=ttl_seconds,
         booking_summary=booking_summary,
     )
-    if status == 200 and result.get("ok"):
-        _clear_rwcc_pending(line_user_id)
     return result, status
 
 
@@ -2885,12 +3077,22 @@ def _get_rwcc_confirmation_offer(access_token: str, booking_summary: dict) -> di
     if total_points is None or total_points <= 0 or total_points < total_required_points:
         return None
 
+    prompt = _rwcc_confirmation_text(offer["required_rwcc_points"], total_points)
+    if _summary_has_payable_gratuity(booking_summary):
+        modes = booking_summary.get("gratuity_charge_mode") or []
+        if isinstance(modes, dict):
+            modes = [modes]
+        mode = modes[0] if modes and isinstance(modes[0], dict) else {}
+        currency = mode.get("payment_gateway_currency_code") or mode.get("currency") or ""
+        amount = _summary_gratuity_credit_card_amount(booking_summary)
+        prompt = (f"含房費預計共用 {_fmt_decimal(total_required_points)} 點，"
+                  f"另需刷卡支付服務費 {currency} {amount:,.2f}。\n" + prompt)
     return {
         "required_rwcc_points": _fmt_decimal(offer.get("required_rwcc_points")),
         "cabin_fare_points": _fmt_decimal(offer.get("cabin_fare_points")),
         "total_required_cabin_credits": _fmt_decimal(total_required_points),
         "available_cabin_credits": _fmt_decimal(total_points),
-        "prompt_text": _rwcc_confirmation_text(offer.get("required_rwcc_points"), total_points),
+        "prompt_text": prompt,
     }
 
 
@@ -2937,11 +3139,13 @@ def _get_rwcc_pending(line_user_id: str) -> dict | None:
     return _mutate_rwcc_pending(_mutator)
 
 
-def _pop_rwcc_pending(line_user_id: str) -> dict | None:
+def _pop_rwcc_pending(line_user_id: str, expected: dict) -> dict | None:
     if not line_user_id:
         return None
 
     def _mutator(data: dict):
+        if data.get(line_user_id) != expected:
+            return None
         item = data.pop(line_user_id, None)
         return item if isinstance(item, dict) else None
 
