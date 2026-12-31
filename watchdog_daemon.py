@@ -3,6 +3,7 @@ import os
 import time
 
 import requests
+import cruise_recovery
 from dotenv import load_dotenv
 from filelock import FileLock
 from linebot import LineBotApi
@@ -242,6 +243,10 @@ def main():
             state[name]["last_down_alert_at"] = now
             msg = f"[{ts()}] 【系統監控】偵測到 {name} 可能已停止（連續 {int(now - first_fail_at)} 秒無回應）：{err}。"
             notify(scope, msg, features, costco_api, cruise_api, cruise_log_api)
+        try:
+            cruise_recovery.check(features, state["bot_server"]["fails"] == 0)
+        except Exception as exc:
+            print(f"[{ts()}] [WATCHDOG] Codex recovery check failed: {type(exc).__name__}", flush=True)
         time.sleep(CHECK_INTERVAL_SECONDS)
 
 
